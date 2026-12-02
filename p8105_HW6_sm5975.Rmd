@@ -1,0 +1,7 @@
+---
+title: "p8105_hw6_sm5975"
+author: "Sania Sheifuddin"
+date: "2026-12-02"
+output: github_document
+---
+
