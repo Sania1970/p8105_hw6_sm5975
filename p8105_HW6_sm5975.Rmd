@@ -5,3 +5,207 @@ date: "2026-12-02"
 output: github_document
 ---
 
+
+```{r setup, message = FALSE}
+library(tidyverse)
+library(modelr)
+
+set.seed(1)
+
+knitr::opts_chunk$set(
+  fig.width = 8,
+  fig.height = 6,
+  out.width = "90%"
+)
+
+theme_set(theme_minimal() + theme(legend.position = "bottom"))
+```
+
+## Problem 1
+
+### Data import and cleaning
+
+The code chunk below imports the Washington Post homicide data, creates a `city_state` variable and a binary `resolved` variable, omits cities that don't report victim race (Dallas, TX; Phoenix, AZ; Kansas City, MO) and the data entry error (Tulsa, AL), and limits the analysis to victims whose race is White or Black.
+
+```{r homicide_import, warning = FALSE}
+homicide_df =
+  read_csv("data/homicide-data.csv", show_col_types = FALSE) |>
+  mutate(
+    city_state = str_c(city, ", ", str_to_upper(state)),
+    resolved = as.numeric(disposition == "Closed by arrest"),
+    victim_age = as.numeric(victim_age)) |>
+  filter(
+    !(city_state %in% c("Dallas, TX", "Phoenix, AZ", "Kansas City, MO", "Tulsa, AL")),
+    victim_race %in% c("White", "Black")) |>
+  mutate(victim_race = fct_relevel(victim_race, "White")) |>
+  select(city_state, resolved, victim_age, victim_race, victim_sex)
+```
+
+The resulting dataset has `r nrow(homicide_df)` homicides across `r n_distinct(homicide_df$city_state)` cities. I use `str_to_upper(state)` because one state is recorded as "wI" (Milwaukee). Converting `victim_age` to numeric turns entries recorded as "Unknown" into `NA`.
+
+### Baltimore, MD
+
+The code below fits a logistic regression for Baltimore with resolved vs unresolved as the outcome and victim age, sex, and race as predictors, and saves the `glm` output as an R object.
+
+```{r baltimore_glm}
+baltimore_logistic =
+  homicide_df |>
+  filter(city_state == "Baltimore, MD") |>
+  glm(resolved ~ victim_age + victim_sex + victim_race, data = _, family = binomial())
+```
+
+Because logistic model estimates are log odds ratios, I exponentiate the estimate and the bounds of a 95% confidence interval (estimate ± 1.96 × standard error) to obtain the adjusted odds ratio and its CI.
+
+```{r baltimore_or}
+baltimore_logistic |>
+  broom::tidy() |>
+  mutate(
+    OR = exp(estimate),
+    ci_lower = exp(estimate - 1.96 * std.error),
+    ci_upper = exp(estimate + 1.96 * std.error)) |>
+  filter(term == "victim_sexMale") |>
+  select(term, log_OR = estimate, OR, ci_lower, ci_upper, p.value) |>
+  knitr::kable(digits = 3)
+```
+
+In Baltimore, keeping victim age and race fixed, the odds of a homicide being solved for male victims are about 0.43 times the odds for female victims (95% CI: 0.33 to 0.56). Since the CI excludes 1, homicides with male victims are significantly less likely to be resolved.
+
+### All cities
+
+Next, I nest the data within cities and fit a city-specific logistic regression to each, using `map`, list columns, and `unnest` to extract the adjusted OR and CI comparing male to female victims.
+
+```{r city_glm}
+city_or_df =
+  homicide_df |>
+  nest(data = -city_state) |>
+  mutate(
+    models = map(data, \(df) glm(resolved ~ victim_age + victim_sex + victim_race,
+                                 data = df, family = binomial())),
+    results = map(models, broom::tidy)) |>
+  select(-data, -models) |>
+  unnest(results) |>
+  filter(term == "victim_sexMale") |>
+  mutate(
+    OR = exp(estimate),
+    ci_lower = exp(estimate - 1.96 * std.error),
+    ci_upper = exp(estimate + 1.96 * std.error)) |>
+  select(city_state, OR, ci_lower, ci_upper)
+
+city_or_df |>
+  arrange(OR) |>
+  knitr::kable(digits = 3)
+```
+
+### Plot of ORs and CIs by city
+
+```{r city_or_plot, fig.height = 9}
+city_or_df |>
+  mutate(city_state = fct_reorder(city_state, OR)) |>
+  ggplot(aes(x = city_state, y = OR)) +
+  geom_point() +
+  geom_errorbar(aes(ymin = ci_lower, ymax = ci_upper), width = .3) +
+  geom_hline(yintercept = 1, linetype = "dashed", color = "red") +
+  coord_flip() +
+  labs(
+    title = "Adjusted odds ratios for solving homicides, male vs female victims",
+    x = "City",
+    y = "Adjusted odds ratio (95% CI)",
+    caption = "Adjusted for victim age and race; dashed line marks OR = 1")
+```
+
+In most cities the estimated OR is below 1, meaning that, after adjusting for victim age and race, homicides with male victims are less likely to be solved than those with female victims. New York, NY has the lowest OR, and the CIs for several cities (including Baltimore, Chicago, and Philadelphia) lie entirely below 1. A handful of cities – such as Albuquerque, NM, Stockton, CA, and Fresno, CA – have ORs above 1, but their CIs are very wide and include 1, so there is no evidence of a difference there. Overall, CIs tend to be widest in cities with fewer homicides, and many CIs cross 1, so the male vs female difference is statistically significant in only some cities.
+
+## Problem 2
+
+### Data import
+
+The code chunk below imports the weather data from `p8105.datasets`. Because `weather_df` contains three weather stations, I limit the data to Central Park and keep the variables used in the regression.
+
+```{r weather_import}
+library(p8105.datasets)
+data("weather_df")
+
+central_park_df = 
+  weather_df |> 
+  filter(name == "CentralPark_NY") |> 
+  select(tmax, tmin, prcp)
+```
+
+### Bootstrap
+
+I use `modelr::bootstrap` to draw 5000 bootstrap samples, fit `tmax ~ tmin + prcp` to each, and apply `broom::glance` and `broom::tidy` to each fit.
+
+```{r weather_bootstrap}
+boot_results = 
+  central_park_df |> 
+  modelr::bootstrap(n = 5000) |> 
+  mutate(
+    models = map(strap, \(df) lm(tmax ~ tmin + prcp, data = df)),
+    glance_results = map(models, broom::glance),
+    tidy_results = map(models, broom::tidy)) |> 
+  select(.id, glance_results, tidy_results)
+```
+
+Next, I extract r̂² from the `glance` output, and pivot the `tidy` output so that the `tmin` (β̂₁) and `prcp` (β̂₂) estimates are in separate columns, which makes it easy to compute their product.
+
+```{r weather_estimates}
+r_squared_df = 
+  boot_results |> 
+  select(.id, glance_results) |> 
+  unnest(glance_results) |> 
+  select(.id, r_squared = r.squared)
+
+beta_product_df = 
+  boot_results |> 
+  select(.id, tidy_results) |> 
+  unnest(tidy_results) |> 
+  select(.id, term, estimate) |> 
+  pivot_wider(
+    names_from = term, values_from = estimate) |> 
+  mutate(beta_product = tmin * prcp) |> 
+  select(.id, beta_product)
+
+boot_estimates = 
+  left_join(r_squared_df, beta_product_df, by = ".id")
+```
+
+### Distribution of estimates
+
+```{r weather_plot}
+boot_estimates |> 
+  pivot_longer(
+    r_squared:beta_product,
+    names_to = "quantity", 
+    values_to = "estimate") |> 
+  mutate(
+    quantity = recode(
+      quantity, 
+      r_squared = "r-squared", 
+      beta_product = "beta1 * beta2 (tmin x prcp)"),
+    quantity = fct_inorder(quantity)) |> 
+  ggplot(aes(x = estimate)) + 
+  geom_density(fill = "lightblue", alpha = .5) + 
+  facet_wrap(~quantity, scales = "free") + 
+  labs(
+    title = "Distribution of 5000 bootstrap estimates",
+    x = "Bootstrap estimate",
+    y = "Density") + 
+  theme(strip.text = element_text(size = 12))
+```
+
+The distribution of r̂² is unimodal and close to symmetric, centered around `r round(mean(boot_estimates$r_squared), 3)`, with a slight tail toward lower values; most of the variation in `tmax` is explained by `tmin` and `prcp` in every bootstrap sample. The distribution of β̂₁β̂₂ is also unimodal and centered just below zero, around `r round(mean(boot_estimates$beta_product), 5)`, because the coefficient for `prcp` is small and negative while the coefficient for `tmin` is positive. It has long, thin tails on both sides, likely reflecting how often the few days with very large precipitation values are included in a bootstrap sample. Its 95% CI (below) includes 0, consistent with `prcp` adding little to the prediction of `tmax` once `tmin` is in the model.
+
+### 95% confidence intervals
+
+```{r weather_ci}
+boot_estimates |> 
+  pivot_longer(
+    r_squared:beta_product,
+    names_to = "quantity", 
+    values_to = "estimate") |> 
+  group_by(quantity) |> 
+  summarize(
+    ci_lower = quantile(estimate, 0.025), 
+    ci_upper = quantile(estimate, 0.975)) |> 
+  knitr::kable(digits = 5)
+```
